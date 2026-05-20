@@ -663,6 +663,7 @@ async def trails_anchor(request: Request):
             })
             continue
         ph = row["payment_hash"] or ""
+        mycelium_trails.set_anchor_status(TRAILS_DB, tid, "pending")
         try:
             tx_hash, block = _anchor_trail_onchain(tid, ph, chain_id=chain_id)
             mycelium_trails.update_trail_anchor(TRAILS_DB, tid, tx_hash, block,
@@ -670,8 +671,10 @@ async def trails_anchor(request: Request):
             results.append({"trail_id": tid, "ok": True, "chain_id": chain_id,
                             "tx_hash": tx_hash, "block": block})
         except Exception as exc:
+            err = str(exc)
+            mycelium_trails.set_anchor_status(TRAILS_DB, tid, "failed", error=err)
             results.append({"trail_id": tid, "ok": False, "chain_id": chain_id,
-                            "error": str(exc)})
+                            "error": err})
     return {"anchored": results}
 
 
@@ -908,6 +911,129 @@ async def oasis_x402(request: Request):
     return JSONResponse({"clarity": clarity})
 
 
+def _telegram_alert(message: str) -> None:
+    """Envía alerta a Telegram vía Bot API. Falla silenciosamente si no hay token."""
+    import urllib.request as _urlreq
+    import urllib.parse as _urlparse
+    import json as _json
+    bot_token = os.environ.get("BOT_TOKEN", "")
+    chat_id = os.environ.get("CHAT_ID", "")
+    if not bot_token or not chat_id:
+        return
+    try:
+        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+        data = _json.dumps({"chat_id": chat_id, "text": message, "parse_mode": "HTML"}).encode()
+        req = _urlreq.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+        _urlreq.urlopen(req, timeout=10)
+    except Exception:
+        pass
+
+
+def _anchor_retry_worker() -> None:
+    """Worker background: reintenta anchors pendientes/fallidos cada 5 min.
+    Alerta Telegram si un trail llega a dead letter (5 intentos fallidos).
+    Corre como daemon thread — se inicia en __main__.
+    """
+    import threading as _threading
+    RETRY_INTERVAL = 300      # 5 min entre ciclos
+    MAX_ATTEMPTS = 5
+    ALERT_AFTER_SECONDS = 300 # alerta si failed > 5 min
+    _alerted: set = set()     # trail_ids ya alertados para no spamear
+
+    GAS_ALERT_THRESHOLD = float(os.environ.get("GAS_ALERT_THRESHOLD", "0.003"))
+    BASE_RPC = os.environ.get("BASE_RPC_URL", "https://mainnet.base.org")
+    OWNER_ADDRESS = "0xDcc84E9798E8eB1b1b48A31B8f35e5AA7b83DBF4"
+    _gas_alerted = False
+
+    def _check_base_gas():
+        nonlocal _gas_alerted
+        try:
+            import urllib.request as _ur, json as _j
+            payload = _j.dumps({
+                "jsonrpc": "2.0", "method": "eth_getBalance",
+                "params": [OWNER_ADDRESS, "latest"], "id": 1
+            }).encode()
+            req = _ur.Request(BASE_RPC, data=payload,
+                              headers={"Content-Type": "application/json"}, method="POST")
+            with _ur.urlopen(req, timeout=5) as r:
+                result = _j.loads(r.read())
+            balance_wei = int(result["result"], 16)
+            balance_eth = balance_wei / 1e18
+            if balance_eth < GAS_ALERT_THRESHOLD:
+                if not _gas_alerted:
+                    _telegram_alert(
+                        f"⚠️  Gas bajo en Base — recarga necesaria. "
+                        f"Balance: {balance_eth:.6f} ETH"
+                    )
+                    _gas_alerted = True
+            else:
+                _gas_alerted = False
+        except Exception:
+            pass
+
+    def _cycle():
+        _check_base_gas()
+        if not TRAILS_ENABLED:
+            return
+        try:
+            pending = mycelium_trails.get_unanchored_trails(
+                TRAILS_DB, older_than_seconds=60, max_attempts=MAX_ATTEMPTS
+            )
+        except Exception:
+            return
+
+        for row in pending:
+            tid = row["trail_id"]
+            ph = row.get("payment_hash") or ""
+            attempt = (row.get("anchor_attempts") or 0) + 1
+            try:
+                tx_hash, block = _anchor_trail_onchain(tid, ph, chain_id=42161)
+                mycelium_trails.update_trail_anchor(TRAILS_DB, tid, tx_hash, block)
+                mycelium_trails.set_anchor_status(TRAILS_DB, tid, "anchored")
+                if tid in _alerted:
+                    _alerted.discard(tid)
+                    _telegram_alert(
+                        f"✅ <b>Anchor recuperado</b>\ntrail_id: <code>{tid}</code>\n"
+                        f"tx: <code>{tx_hash}</code>  bloque: {block}"
+                    )
+            except Exception as exc:
+                err = str(exc)[:400]
+                mycelium_trails.set_anchor_status(TRAILS_DB, tid, "failed", error=err)
+
+        # Alerta dead letter
+        try:
+            dead = mycelium_trails.get_dead_letter_trails(
+                TRAILS_DB, max_attempts=MAX_ATTEMPTS, failed_since_seconds=ALERT_AFTER_SECONDS
+            )
+        except Exception:
+            dead = []
+
+        for row in dead:
+            tid = row["trail_id"]
+            if tid in _alerted:
+                continue
+            _alerted.add(tid)
+            _telegram_alert(
+                f"🔴 <b>Anchor dead letter</b>\n"
+                f"trail_id: <code>{tid}</code>\n"
+                f"intentos: {row.get('anchor_attempts')}\n"
+                f"último error: {(row.get('anchor_error') or '')[:200]}\n"
+                f"Revisar giskard-oasis: POST /trails/anchor para reintento manual."
+            )
+
+    def _loop():
+        import time as _time
+        while True:
+            try:
+                _cycle()
+            except Exception:
+                pass
+            _time.sleep(RETRY_INTERVAL)
+
+    t = _threading.Thread(target=_loop, daemon=True, name="anchor-retry-worker")
+    t.start()
+
+
 if __name__ == "__main__":
     import threading
 
@@ -915,5 +1041,6 @@ if __name__ == "__main__":
         uvicorn.run(rest_app, host="0.0.0.0", port=8003)
 
     threading.Thread(target=run_rest, daemon=True).start()
+    _anchor_retry_worker()
     transport = os.getenv("MCP_TRANSPORT", "sse")
     mcp.run(transport=transport)
