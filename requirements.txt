@@ -1,9 +1,10 @@
 anthropic
+cryptography
+eth-account
 fastapi
 httpx
 mcp
 pynacl
-pytest
 python-dotenv
 uvicorn
 web3
