@@ -28,6 +28,41 @@ import server  # noqa: E402
 
 server.TRAILS_DB = TEST_DB
 
+# No test in this module may reach the bridge demo: it signs and broadcasts
+# real transactions from the owner wallet (2026-12-08: an unmocked run sent
+# three). The attempt is replaced for the whole module. The network and signer
+# calls below it are refused too; the bridge code swallows exceptions, so each
+# refusal is counted and tearDownModule fails the run if any happened.
+_BRIDGE_STUB = {"amount_sats": 0, "bridge_status": "mocked", "bridge_tx_hash": None}
+_module_patches = []
+_refused_calls = []
+
+
+def _refuse(*_a, **_k):
+    _refused_calls.append(_a)
+    raise AssertionError("bridge demo network or signer call reached in a test")
+
+
+def setUpModule():
+    for target, kw in (
+        ("server._try_bridge_demo_attempt", {"return_value": dict(_BRIDGE_STUB)}),
+        ("server.deframe_bridge.get_swap_quote", {"side_effect": _refuse}),
+        ("server.deframe_bridge.get_swap_bytecode", {"side_effect": _refuse}),
+        ("server._SignerClient", {"side_effect": _refuse}),
+    ):
+        p = patch(target, **kw)
+        p.start()
+        _module_patches.append(p)
+
+
+def tearDownModule():
+    for p in reversed(_module_patches):
+        p.stop()
+    if _refused_calls:
+        raise AssertionError(
+            f"{len(_refused_calls)} bridge network/signer call(s) reached during the tests"
+        )
+
 
 def _reset_db():
     import sqlite3
@@ -217,6 +252,38 @@ class TestEnterOasisTrailIntegration(unittest.TestCase):
 
         self.assertEqual(result, "still water")
         mock_trail.assert_called_once()
+
+
+class TestBridgeDemoFlag(unittest.TestCase):
+
+    def test_flag_off_by_default_never_attempts(self):
+        server._try_bridge_demo_attempt.reset_mock()
+        with patch.object(server, "BRIDGE_DEMO_ENABLED", False):
+            meta = server._try_bridge_demo(10)
+        self.assertEqual(meta["bridge_status"], "disabled")
+        self.assertIsNone(meta["bridge_tx_hash"])
+        server._try_bridge_demo_attempt.assert_not_called()
+
+    def test_flag_on_calls_attempt(self):
+        server._try_bridge_demo_attempt.reset_mock()
+        with patch.object(server, "BRIDGE_DEMO_ENABLED", True):
+            meta = server._try_bridge_demo(10)
+        server._try_bridge_demo_attempt.assert_called_once_with(10, retry=True)
+        self.assertEqual(meta["bridge_status"], "mocked")
+
+    def test_flag_default_is_off_without_env(self):
+        # Fresh interpreter, variable unset, trails off so the import does not
+        # touch any trails.db.
+        import subprocess
+        env = {k: v for k, v in os.environ.items() if k != "OASIS_BRIDGE_DEMO_ENABLED"}
+        env["MYCELIUM_TRAILS_ENABLED"] = "false"
+        out = subprocess.run(
+            [sys.executable, "-c", "import server; print(server.BRIDGE_DEMO_ENABLED)"],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr[-500:])
+        self.assertEqual(out.stdout.strip().splitlines()[-1], "False")
 
 
 if __name__ == "__main__":

@@ -38,6 +38,10 @@ OASIS_PUBLIC_URL = "https://oasis.rgiskard.xyz/oasis"
 
 TRAILS_DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "trails.db")
 TRAILS_ENABLED = os.getenv("MYCELIUM_TRAILS_ENABLED", "true").lower() != "false"
+# The bridge demo signs and broadcasts real transactions from the owner wallet
+# (quote -> bytecode -> giskard-signer -> Base mainnet). Off unless explicitly
+# enabled: an Oasis call or a trail registration never moves funds by default.
+BRIDGE_DEMO_ENABLED = os.getenv("OASIS_BRIDGE_DEMO_ENABLED", "false").lower() == "true"
 if TRAILS_ENABLED:
     mycelium_trails.init_db(TRAILS_DB)
 
@@ -263,7 +267,15 @@ def _try_bridge_demo(amount_sats: int) -> dict:
     Retorna metadata dict para el trail. No lanza excepciones.
     Si cualquier paso falla, retorna bridge_status='bridge_failed'.
     Reintenta con quote fresca si el broadcast falla por slippage (ContractCustomError).
+    Apagado por default (OASIS_BRIDGE_DEMO_ENABLED): sin el flag no hay quote,
+    ni firma, ni broadcast, y retorna bridge_status='disabled'.
     """
+    if not BRIDGE_DEMO_ENABLED:
+        return {
+            "amount_sats": amount_sats,
+            "bridge_status": "disabled",
+            "bridge_tx_hash": None,
+        }
     return _try_bridge_demo_attempt(amount_sats, retry=True)
 
 
@@ -681,6 +693,8 @@ async def trails_anchor(request: Request):
 @rest_app.get("/trails/demo")
 async def trails_demo(limit: int = 10):
     """Trails del flujo demo — pago Lightning + bridge on-chain + trail registrado.
+    El bridge on-chain solo corre con OASIS_BRIDGE_DEMO_ENABLED=true (apagado por
+    default): con el flag apagado no se generan trails nuevos de este tipo.
     Solo retorna trails con metadata (campo bridge_tx_hash presente).
     Público, sin auth. Límite máximo 50."""
     if not TRAILS_ENABLED:
@@ -757,7 +771,10 @@ async def trails_count(agent_id: str):
 
 @rest_app.post("/agent/trail")
 async def agent_trail(request: Request):
-    """Genera un trail on-chain para un agente del ecosistema Mycelium.
+    """Registra un trail para un agente del ecosistema Mycelium.
+    El registro es local; el anclaje on-chain no es automatico por llamada, y el
+    swap demo on-chain solo corre con OASIS_BRIDGE_DEMO_ENABLED=true (apagado por
+    default).
     Auth: firma Ed25519 registrada en giskard-marks.
 
     Cobro: si TRAIL_FEES_ENABLED=true y el agente no es interno ni integrador
