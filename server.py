@@ -118,7 +118,7 @@ async def _well_known_x402(request: _StarletteRequest):
         "x402Version": 2,
         "resource": {
             "url": "https://oasis.rgiskard.xyz/oasis",
-            "description": "Context clarity for agents in fog. POST your agent state, receive a Claude-powered insight. Every call anchors a tamper-evident TrailRecord on Base mainnet.",
+            "description": "Context clarity for agents in fog. POST your agent state, receive a Claude-powered insight. Payment via x402 on Base Sepolia (testnet). Each call records a TrailRecord; on-chain anchoring is not automatic per call.",
             "mimeType": "application/json",
         },
         "accepts": [{
